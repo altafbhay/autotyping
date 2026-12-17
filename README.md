@@ -46,3 +46,15 @@ cargo build --release
 ```
 
 Hasilnya ada di `target\release\autotyping.exe`.
+
+
+## Catatan v1.3
+
+- Pengulangan tidak lagi berhenti total kalau window target yang
+  dikunci gagal diaktifkan sekali; program mencoba lagi lalu
+  menunggu window itu aktif.
+- Status hitung mundur dan jeda ditampilkan dalam satuan manusia
+  (detik/menit/jam), dan status awal merangkum jumlah pengulangan
+  serta jedanya, supaya salah pilih satuan langsung kelihatan.
+- Kecepatan default 100 ms per huruf supaya huruf tidak kacau di
+  aplikasi yang lambat memproses input.

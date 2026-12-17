@@ -311,7 +311,7 @@ unsafe fn build_ui(parent: HWND) {
     label(parent, "waktu buat pindah ke aplikasi tujuan", 300, 176, 230);
 
     label(parent, "Kecepatan (ms per huruf):", 16, 210, 180);
-    EDIT_SPEED = number_edit(parent, "50", 210, 206, ID_SPEED);
+    EDIT_SPEED = number_edit(parent, "100", 210, 206, ID_SPEED);
     label(parent, "0 = langsung semua", 300, 210, 180);
 
     label(parent, "Jumlah pengulangan:", 16, 244, 180);
@@ -551,6 +551,28 @@ fn sleep_interruptible(ms: u64) -> bool {
     }
 }
 
+fn format_duration(seconds: u64) -> String {
+    if seconds >= 3600 {
+        let h = seconds / 3600;
+        let m = (seconds % 3600) / 60;
+        if m > 0 {
+            format!("{} jam {} menit", h, m)
+        } else {
+            format!("{} jam", h)
+        }
+    } else if seconds >= 60 {
+        let m = seconds / 60;
+        let d = seconds % 60;
+        if d > 0 {
+            format!("{} menit {} detik", m, d)
+        } else {
+            format!("{} menit", m)
+        }
+    } else {
+        format!("{} detik", seconds)
+    }
+}
+
 fn countdown(hwnd: usize, seconds: u64, what: &str) -> bool {
     if seconds == 0 {
         return !STOP.load(Ordering::SeqCst);
@@ -568,7 +590,7 @@ fn countdown(hwnd: usize, seconds: u64, what: &str) -> bool {
         let remaining = (end - now).as_secs() + 1;
         if remaining != last_shown {
             last_shown = remaining;
-            post_status(hwnd, format!("Status: {} dalam {} detik...", what, remaining));
+            post_status(hwnd, format!("Status: {} dalam {}...", what, format_duration(remaining)));
         }
         thread::sleep(Duration::from_millis(50));
     }
@@ -732,11 +754,29 @@ fn worker(job: Job) {
             }
 
             if job.target_hwnd != 0 && !activate_target(job.target_hwnd) {
+                // Jangan matikan pengulangan hanya karena fokus gagal
+                // dipindah sekali. Coba lagi, lalu jeda menunggu user
+                // mengaktifkan window target sendiri.
                 post_status(
                     job.hwnd,
-                    "Status: aplikasi tujuan tidak bisa diaktifkan.".to_string(),
+                    "Status: menunggu aplikasi tujuan aktif...".to_string(),
                 );
-                break;
+                let mut activated = false;
+                for _ in 0..5 {
+                    if STOP.load(Ordering::SeqCst) {
+                        break;
+                    }
+                    if activate_target(job.target_hwnd) {
+                        activated = true;
+                        break;
+                    }
+                    if !sleep_interruptible(500) {
+                        break;
+                    }
+                }
+                if !activated && !wait_for_target(job.hwnd, job.target_hwnd) {
+                    break;
+                }
             }
             if job.auto_enter_only {
                 if !wait_for_target(job.hwnd, job.target_hwnd) {
@@ -795,7 +835,7 @@ unsafe fn start_job(parent: HWND) {
         hwnd: parent as usize,
         text,
         delay_secs: read_number(EDIT_DELAY, 5, 3600),
-        speed_ms: read_number(EDIT_SPEED, 50, 5000),
+        speed_ms: read_number(EDIT_SPEED, 100, 5000),
         repeat: read_number(EDIT_REPEAT, 1, 100_000),
         interval_secs: {
             let unit_idx = SendMessageW(COMBO_INTERVAL_UNIT, CB_GETCURSEL, 0, 0);
@@ -817,7 +857,19 @@ unsafe fn start_job(parent: HWND) {
     RUNNING.store(true, Ordering::SeqCst);
     EnableWindow(BTN_START, 0);
     EnableWindow(BTN_STOP, 1);
-    SetWindowTextW(LABEL_STATUS, wide("Status: bersiap...").as_ptr());
+    let summary = if job.repeat == 0 {
+        format!(
+            "Status: bersiap, pengulangan tanpa batas, jeda {}...",
+            format_duration(job.interval_secs)
+        )
+    } else {
+        format!(
+            "Status: bersiap, {}x pengulangan, jeda {}...",
+            job.repeat,
+            format_duration(job.interval_secs)
+        )
+    };
+    SetWindowTextW(LABEL_STATUS, wide(&summary).as_ptr());
 
     thread::spawn(move || worker(job));
 }
