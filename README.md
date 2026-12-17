@@ -58,3 +58,13 @@ Hasilnya ada di `target\release\autotyping.exe`.
   serta jedanya, supaya salah pilih satuan langsung kelihatan.
 - Kecepatan default 100 ms per huruf supaya huruf tidak kacau di
   aplikasi yang lambat memproses input.
+
+
+## Catatan v1.4
+
+- Tombol **Jeda (F10)** untuk pause kapan saja: saat hitung mundur
+  mulai, di tengah mengetik, maupun di jeda antar pengulangan.
+  Tombolnya berubah jadi **Lanjutkan (F10)**; resume meneruskan
+  persis dari titik berhenti, sisa waktu jeda antar pengulangan
+  tidak hangus selama pause. Berhenti (F9) tetap bekerja dari
+  keadaan pause.

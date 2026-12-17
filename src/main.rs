@@ -8,7 +8,7 @@ use std::ffi::c_void;
 use std::ptr::null_mut;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 type HWND = *mut c_void;
 type HINSTANCE = *mut c_void;
@@ -61,6 +61,7 @@ const VK_RETURN: u16 = 0x0D;
 const VK_TAB: u16 = 0x09;
 const VK_F8: u32 = 0x77;
 const VK_F9: u32 = 0x78;
+const VK_F10: u32 = 0x79;
 
 const INPUT_KEYBOARD: DWORD = 1;
 const KEYEVENTF_KEYUP: DWORD = 0x0002;
@@ -82,6 +83,7 @@ const ID_TARGET: usize = 1010;
 const ID_REFRESH: usize = 1011;
 const ID_INTERVAL_UNIT: usize = 1012;
 const ID_AUTO_ENTER_ONLY: usize = 1013;
+const ID_PAUSE: usize = 1014;
 
 #[repr(C)]
 struct Point {
@@ -212,6 +214,7 @@ extern "system" {
 
 static RUNNING: AtomicBool = AtomicBool::new(false);
 static STOP: AtomicBool = AtomicBool::new(false);
+static PAUSED: AtomicBool = AtomicBool::new(false);
 static MAIN_HWND: AtomicUsize = AtomicUsize::new(0);
 
 static mut FONT: *mut c_void = null_mut();
@@ -223,6 +226,7 @@ static mut EDIT_INTERVAL: HWND = null_mut();
 static mut CHECK_ENTER: HWND = null_mut();
 static mut BTN_START: HWND = null_mut();
 static mut BTN_STOP: HWND = null_mut();
+static mut BTN_PAUSE: HWND = null_mut();
 static mut LABEL_STATUS: HWND = null_mut();
 static mut COMBO_TARGET: HWND = null_mut();
 static mut COMBO_INTERVAL_UNIT: HWND = null_mut();
@@ -419,6 +423,19 @@ unsafe fn build_ui(parent: HWND) {
         0,
     );
     EnableWindow(BTN_STOP, 0);
+    BTN_PAUSE = create_control(
+        "BUTTON",
+        "Jeda (F10)",
+        WS_TABSTOP | BS_PUSHBUTTON,
+        340,
+        434,
+        150,
+        36,
+        ID_PAUSE,
+        parent,
+        0,
+    );
+    EnableWindow(BTN_PAUSE, 0);
 
     LABEL_STATUS = create_control(
         "STATIC",
@@ -535,20 +552,40 @@ fn post_status(hwnd: usize, text: String) {
     }
 }
 
-fn sleep_interruptible(ms: u64) -> bool {
-    // Return false kalau diminta berhenti.
-    let end = Instant::now() + Duration::from_millis(ms);
-    loop {
+fn wait_while_paused(hwnd: usize) -> bool {
+    // Return false kalau diminta berhenti selagi jeda (pause).
+    if !PAUSED.load(Ordering::SeqCst) {
+        return !STOP.load(Ordering::SeqCst);
+    }
+    post_status(
+        hwnd,
+        "Status: dijeda (pause). Tekan Lanjutkan atau F10 untuk resume.".to_string(),
+    );
+    while PAUSED.load(Ordering::SeqCst) {
         if STOP.load(Ordering::SeqCst) {
             return false;
         }
-        let now = Instant::now();
-        if now >= end {
-            return true;
-        }
-        let remaining = end - now;
-        thread::sleep(remaining.min(Duration::from_millis(25)));
+        thread::sleep(Duration::from_millis(50));
     }
+    !STOP.load(Ordering::SeqCst)
+}
+
+fn sleep_interruptible(hwnd: usize, ms: u64) -> bool {
+    // Return false kalau diminta berhenti. Waktu jeda (pause)
+    // tidak dihitung, jadi sisa waktu tetap utuh saat resume.
+    let mut remaining_ms = ms;
+    while remaining_ms > 0 {
+        if STOP.load(Ordering::SeqCst) {
+            return false;
+        }
+        if !wait_while_paused(hwnd) {
+            return false;
+        }
+        let step = remaining_ms.min(25);
+        thread::sleep(Duration::from_millis(step));
+        remaining_ms -= step;
+    }
+    !STOP.load(Ordering::SeqCst)
 }
 
 fn format_duration(seconds: u64) -> String {
@@ -577,22 +614,29 @@ fn countdown(hwnd: usize, seconds: u64, what: &str) -> bool {
     if seconds == 0 {
         return !STOP.load(Ordering::SeqCst);
     }
-    let end = Instant::now() + Duration::from_secs(seconds);
+    let mut remaining_ms = seconds * 1000;
     let mut last_shown = u64::MAX;
     loop {
         if STOP.load(Ordering::SeqCst) {
             return false;
         }
-        let now = Instant::now();
-        if now >= end {
+        if remaining_ms == 0 {
             return true;
         }
-        let remaining = (end - now).as_secs() + 1;
+        if PAUSED.load(Ordering::SeqCst) {
+            if !wait_while_paused(hwnd) {
+                return false;
+            }
+            last_shown = u64::MAX; // tampilkan lagi sisa waktu setelah resume
+            continue;
+        }
+        let remaining = remaining_ms.div_ceil(1000);
         if remaining != last_shown {
             last_shown = remaining;
             post_status(hwnd, format!("Status: {} dalam {}...", what, format_duration(remaining)));
         }
         thread::sleep(Duration::from_millis(50));
+        remaining_ms = remaining_ms.saturating_sub(50);
     }
 }
 
@@ -658,6 +702,9 @@ fn wait_for_target(hwnd: usize, target: usize) -> bool {
         if STOP.load(Ordering::SeqCst) {
             return false;
         }
+        if !wait_while_paused(hwnd) {
+            return false;
+        }
         unsafe {
             if IsWindow(target as HWND) == 0 {
                 post_status(hwnd, "Status: aplikasi tujuan sudah tertutup.".to_string());
@@ -683,6 +730,9 @@ fn type_text(hwnd: usize, text: &str, speed_ms: u64, target: usize) -> bool {
         if STOP.load(Ordering::SeqCst) {
             return false;
         }
+        if !wait_while_paused(hwnd) {
+            return false;
+        }
         if !wait_for_target(hwnd, target) {
             return false;
         }
@@ -697,7 +747,7 @@ fn type_text(hwnd: usize, text: &str, speed_ms: u64, target: usize) -> bool {
                 }
             }
         }
-        if speed_ms > 0 && !sleep_interruptible(speed_ms) {
+        if speed_ms > 0 && !sleep_interruptible(hwnd, speed_ms) {
             return false;
         }
     }
@@ -723,6 +773,9 @@ fn worker(job: Job) {
         let mut round: u64 = 1;
         loop {
             if STOP.load(Ordering::SeqCst) {
+                break;
+            }
+            if !wait_while_paused(job.hwnd) {
                 break;
             }
             if job.repeat > 0 && round > job.repeat {
@@ -770,7 +823,7 @@ fn worker(job: Job) {
                         activated = true;
                         break;
                     }
-                    if !sleep_interruptible(500) {
+                    if !sleep_interruptible(job.hwnd, 500) {
                         break;
                     }
                 }
@@ -854,9 +907,12 @@ unsafe fn start_job(parent: HWND) {
     };
 
     STOP.store(false, Ordering::SeqCst);
+    PAUSED.store(false, Ordering::SeqCst);
     RUNNING.store(true, Ordering::SeqCst);
     EnableWindow(BTN_START, 0);
     EnableWindow(BTN_STOP, 1);
+    EnableWindow(BTN_PAUSE, 1);
+    SetWindowTextW(BTN_PAUSE, wide("Jeda (F10)").as_ptr());
     let summary = if job.repeat == 0 {
         format!(
             "Status: bersiap, pengulangan tanpa batas, jeda {}...",
@@ -876,8 +932,27 @@ unsafe fn start_job(parent: HWND) {
 
 unsafe fn stop_job() {
     if RUNNING.load(Ordering::SeqCst) {
+        PAUSED.store(false, Ordering::SeqCst);
         STOP.store(true, Ordering::SeqCst);
         SetWindowTextW(LABEL_STATUS, wide("Status: menghentikan...").as_ptr());
+    }
+}
+
+unsafe fn toggle_pause() {
+    if !RUNNING.load(Ordering::SeqCst) {
+        return;
+    }
+    let now_paused = !PAUSED.load(Ordering::SeqCst);
+    PAUSED.store(now_paused, Ordering::SeqCst);
+    if now_paused {
+        SetWindowTextW(BTN_PAUSE, wide("Lanjutkan (F10)").as_ptr());
+        SetWindowTextW(
+            LABEL_STATUS,
+            wide("Status: dijeda (pause). Tekan Lanjutkan atau F10 untuk resume.").as_ptr(),
+        );
+    } else {
+        SetWindowTextW(BTN_PAUSE, wide("Jeda (F10)").as_ptr());
+        SetWindowTextW(LABEL_STATUS, wide("Status: dilanjutkan...").as_ptr());
     }
 }
 
@@ -889,12 +964,14 @@ extern "system" fn wnd_proc(hwnd: HWND, msg: UINT, w_param: WPARAM, l_param: LPA
                 build_ui(hwnd);
                 RegisterHotKey(hwnd, 1, 0, VK_F8);
                 RegisterHotKey(hwnd, 2, 0, VK_F9);
+                RegisterHotKey(hwnd, 3, 0, VK_F10);
                 0
             }
             WM_COMMAND => {
                 match w_param & 0xFFFF {
                     ID_START => start_job(hwnd),
                     ID_STOP => stop_job(),
+                    ID_PAUSE => toggle_pause(),
                     ID_REFRESH => refresh_targets(),
                     _ => {}
                 }
@@ -910,6 +987,7 @@ extern "system" fn wnd_proc(hwnd: HWND, msg: UINT, w_param: WPARAM, l_param: LPA
                         }
                     }
                     2 => stop_job(),
+                    3 => toggle_pause(),
                     _ => {}
                 }
                 0
@@ -922,19 +1000,25 @@ extern "system" fn wnd_proc(hwnd: HWND, msg: UINT, w_param: WPARAM, l_param: LPA
                 0
             }
             WM_APP_DONE => {
+                PAUSED.store(false, Ordering::SeqCst);
                 EnableWindow(BTN_START, 1);
                 EnableWindow(BTN_STOP, 0);
+                EnableWindow(BTN_PAUSE, 0);
+                SetWindowTextW(BTN_PAUSE, wide("Jeda (F10)").as_ptr());
                 0
             }
             WM_CLOSE => {
+                PAUSED.store(false, Ordering::SeqCst);
                 STOP.store(true, Ordering::SeqCst);
                 DestroyWindow(hwnd);
                 0
             }
             WM_DESTROY => {
+                PAUSED.store(false, Ordering::SeqCst);
                 STOP.store(true, Ordering::SeqCst);
                 UnregisterHotKey(hwnd, 1);
                 UnregisterHotKey(hwnd, 2);
+                UnregisterHotKey(hwnd, 3);
                 PostQuitMessage(0);
                 0
             }
